@@ -2,7 +2,8 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from docspilot.llm import LLMResult, cost_usd
+from docspilot.llm import LLMResult, complete, cost_usd
+from tests.fakes import FakeLLM
 
 
 @pytest.mark.parametrize(
@@ -30,3 +31,22 @@ def test_LLMresult_is_readonly():
 
     with pytest.raises(FrozenInstanceError):
         llmresult.text = "hi"
+
+
+def test_complete_returns_fake_reply():
+    result = complete("hi", client=FakeLLM(reply="hello"))
+    assert result.text == "hello"
+
+
+def test_complete_reports_tokens_and_cost():
+    result = complete("hi", client=FakeLLM())
+    assert result.input_tokens == 10
+    assert result.output_tokens == 5
+    assert result.cost_usd == pytest.approx(cost_usd(10, 5))
+
+
+def test_complete_sends_prompt_to_client():
+    fake = FakeLLM()
+    complete("hi", client=fake)
+    assert fake.last_prompt == "hi"
+    assert fake.calls == 1
