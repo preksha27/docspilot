@@ -1,0 +1,7 @@
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.6          # your ruff version, with a v in front
+    hooks:
+      - id: ruff-check            # the linter hook
+        args: [--fix]        # auto-fix
+      - id: ruff-format            # the formatter hook
