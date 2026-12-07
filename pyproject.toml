@@ -1,0 +1,21 @@
+[project]
+name = "docspilot"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = ["httpx", "tenacity", "python-dotenv"]
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff", "pre-commit"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
