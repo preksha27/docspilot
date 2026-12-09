@@ -2,7 +2,7 @@
 name = "docspilot"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = ["httpx", "tenacity", "python-dotenv"]
+dependencies = ["httpx", "tenacity", "python-dotenv", "pypdf"]
 
 [project.optional-dependencies]
 dev = ["pytest", "ruff", "pre-commit"]
