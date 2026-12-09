@@ -345,3 +345,174 @@ A new feature. Others: `fix:`, `docs:`, `chore:`, `test:`, `refactor:`, `ci:`.
 4. It's relative to `base_dir` and uses POSIX separators, so no machine-specific prefix and no backslashes.
 5. A whitespace-only file only looks non-empty until it's cleaned.
 </details>
+
+---
+
+## 2026-12-09 · DP-6: Heading-aware chunker
+
+### The big picture
+`Documents → CHUNKS → embeddings → search → LLM`. A whole document is too vague to embed and too big to put in a prompt, so each Document is cut into pieces (~1,000 characters). **Heading-aware** means each chunk also knows which section it lives in (`"Install > Docker"`), which helps both retrieval and citations.
+
+**Used in DocsPilot:** `src/docspilot/chunking.py` (`chunk_documents`).
+
+<details><summary>Q: Why chunk at all? Why not embed whole documents?</summary>
+
+One vector for a 40-page document is too vague to match a specific question, and the LLM prompt has a size limit. Small, focused chunks match better and let us send only the relevant passages.
+</details>
+
+<details><summary>Q: What does "heading-aware" add over fixed-size chunking?</summary>
+
+Chunks follow the document's own structure and carry their section path, so a chunk is never a random slice across two topics, and answers can cite "Install > Docker" and not just a file.
+</details>
+
+---
+
+### 1. Chunk size and overlap
+- `CHUNK_SIZE = 1000`, `CHUNK_OVERLAP = 150` characters (from `docs/prd-questions.md`, row 2; tune later with the eval set).
+- Overlap exists so a sentence cut at a boundary still appears whole in at least one chunk.
+- Validation: `0 <= overlap < size`, else `ValueError`. With `overlap >= size` the window could never move forward.
+
+<details><summary>Q: Why must overlap be smaller than size?</summary>
+
+Each window starts `size - overlap` characters after the previous one. If that is 0 or negative, the loop never advances (infinite loop).
+</details>
+
+<details><summary>Q (interview): Characters or tokens for chunk size?</summary>
+
+Tokens match what the model and embedder actually count, but need a tokenizer dependency. Characters are simple and good enough for v1; revisit with the eval set.
+</details>
+
+---
+
+### 2. Parsing Markdown line by line (a small state machine)
+State kept while looping over lines: the current heading path, whether we are inside a code fence, and the lines of the current section.
+- A line starting with ``` toggles the fence flag; while it is on, `#` lines are plain text (they are code comments).
+- A heading regex finds the level and title. A new heading **replaces its own level and clears deeper levels** (`# A`, `## B`, `# C` → sections `A`, `A > B`, `C`).
+- Headings with no text under them produce no chunk. Text before the first heading has `section = ""`.
+
+**Bug we hit:** storing the path as a plain list indexed by level breaks when levels are skipped (`## X … ## Y` gave `"X > Y"`). Storing `(level, heading)` pairs and dropping entries `>= new level` fixes it.
+
+<details><summary>Q: Why ignore `#` lines inside code fences?</summary>
+
+In shell, Python and YAML a leading `#` is a comment, not a heading. Treating it as a heading would invent fake sections.
+</details>
+
+<details><summary>Q: Why did the positional list fail, and what did we use instead?</summary>
+
+Position isn't the same as heading level once levels are skipped. A list of `(level, heading)` pairs keeps the real level, so "replace this level, clear deeper ones" is a simple filter.
+</details>
+
+---
+
+### 3. Sliding window that prefers whitespace
+For a section longer than `CHUNK_SIZE`:
+1. Take up to `size` characters, but cut at the **last whitespace** so words aren't split.
+2. The next window starts about `overlap` characters back, moved forward to a word start.
+3. **Progress invariant:** the cut must be past `start + overlap`, so each window starts later than the last.
+4. If one word fills the whole window, **hard cut** and keep the exact overlap.
+
+<details><summary>Q: How do you guarantee the loop terminates?</summary>
+
+The cut is always beyond `start + overlap`, so the next start (`cut - overlap`) is greater than the current start. The start strictly increases until it passes the end of the text.
+</details>
+
+<details><summary>Q: What happens with a 5,000-character base64 string with no spaces?</summary>
+
+There is no whitespace to cut at, so it falls back to a hard cut at `size` and keeps the exact overlap.
+</details>
+
+---
+
+### 4. Deterministic IDs and content hashes
+- `content_hash = sha256(text)` (full hex). `chunk_id = sha256(source::page::section::text)[:16]`.
+- **Why `hashlib.sha256`, not `hash()` or `uuid4()`:** `hash()` is randomised per process and `uuid4()` is random. Either gives new IDs on every run, so every chunk would look new. A sha256 of the content is the same every time.
+- Why the ID includes `source_path` and `page`: the same text in two files (or on two pages) must not collide.
+- **Why:** DP-8 re-ingests and skips chunks whose ID already exists.
+- **Consequence:** changing a word changes the `chunk_id`, so the old ID becomes stale and must be deleted later.
+
+<details><summary>Q: Why not Python's built-in `hash()` for IDs?</summary>
+
+For strings it uses a per-process random salt, so the same text hashes differently on each run. IDs must be stable across runs.
+</details>
+
+<details><summary>Q (interview): `content_hash` and `chunk_id` both come from the text. Why have both?</summary>
+
+`content_hash` identifies the text alone (full digest, change detection). `chunk_id` also folds in location (`source`, `page`, `section`), so identical text in different places gets different IDs.
+</details>
+
+<details><summary>Q (interview): What changes if someone edits one word early in a long section?</summary>
+
+That chunk gets a new ID, and because fixed windows shift, all later windows in the same section change too. Fine for v1 because most sections are short.
+</details>
+
+---
+
+### 5. Dedupe, and a conflict worth remembering
+Two chunks in one file with the same ID (same text, same section) are kept once, with a debug log of the ID and source (never the text).
+
+The spec's example `"word " * 2000` ("several chunks") conflicts with this rule: its windows all have identical text, so they collapse (the real result is 2 chunks). Tests use numbered words (`word0 word1 …`) instead. **When a test example and a rule disagree, say so and pick one explicitly.**
+
+<details><summary>Q: Why does `"word " * 2000` not produce many chunks?</summary>
+
+Full windows are word-aligned and identical, so they have the same text, the same section and the same `chunk_id`, and dedupe keeps only the first.
+</details>
+
+---
+
+### 6. Testing lessons from this ticket
+- Check unhappy and odd inputs: empty text, skipped heading levels, one giant word, emoji and Kannada text.
+- Test the ID formula directly against `hashlib` so an accidental formula change fails loudly.
+- Test overlap with **unique** tokens (`w0 w1 …`), or repeated text will match by accident.
+- Two failing tests found real bugs (the positional path, the lost overlap), so write the odd cases early.
+
+<details><summary>Self-test</summary>
+
+1. `# A`, `## B`, `### C`, `## D`: what are the four section paths? → `A`, `A > B`, `A > B > C`, `A > D`.
+2. A PDF page 3 and page 4 contain identical text. Same chunk ID? → No: `page` is part of the ID.
+3. Why is the same `README.md` text under the same heading in `a/` and `b/` safe? → `source_path` is in the ID, so the IDs differ.
+4. Where do you change the chunk size for an experiment? → Pass `size=` and `overlap=` to `chunk_documents`, or edit the constants.
+</details>
+
+---
+
+### 7. How this comes up in interviews
+Nobody asks for the whole chunker typed from memory. Expect these instead.
+
+**Explain your pipeline:** "Files are loaded into Documents (text, source, page), each Document is split into sections by Markdown heading, long sections are cut into ~1,000-character windows with ~150 overlap, and every chunk gets a deterministic ID from a hash of its content and location."
+
+**Small live-coding versions:**
+1. *Sliding window with overlap:* start at 0, take `size` characters, move forward by `size - overlap`, stop when the start passes the end. Guard: `overlap < size`.
+2. *Nested path while scanning lines:* keep a list of `(level, heading)`. A new heading removes entries with the same or a deeper level, then appends itself.
+
+<details><summary>Q: Walk me through your chunking strategy.</summary>
+
+Split by structure first (headings), then by size (windows) only when a section is too long. Each chunk carries `source`, `page`, `title` and `section` for citations, plus a content-based ID so re-ingesting skips unchanged chunks.
+</details>
+
+<details><summary>Q: What are the trade-offs of chunk size?</summary>
+
+Too small: chunks lose context and the search returns fragments. Too big: the embedding gets vague, the prompt fills up, and irrelevant text comes along. ~1,000 characters is a starting point to tune against an eval set.
+</details>
+
+<details><summary>Q: What edge cases did you handle?</summary>
+
+Empty text, a heading with no text, a `#` inside a code block, skipped heading levels, a single word longer than the window, text with emoji or non-Latin scripts, and identical text in different files or pages (different IDs).
+</details>
+
+<details><summary>Q: What are the limitations?</summary>
+
+A very long section can be cut in the middle of a code block. Editing text early in a long split section changes the IDs of every later window. Indentation is flattened by `clean_text`, so an indented `# x` can look like a heading. These are acceptable for v1 and can be improved later.
+</details>
+
+<details><summary>Q: How would you make ingestion incremental?</summary>
+
+Store each chunk's `chunk_id`. On re-ingest, compute the IDs again, embed only the new ones, and delete stored IDs that no longer appear. This works because the IDs are deterministic.
+</details>
+
+### 8. A study tip from this ticket: watch the variables change
+When a loop with several changing variables is hard to read, add a `print` at the top of the loop (`line`, `match`, `path`, `lines`, `in_fence`) and run it on a tiny input. Reading a trace row by row makes the logic visible. Remove the `print` afterwards.
+
+Things to redo yourself when you have energy:
+- Write the simple window loop (`start += size - overlap`) from scratch.
+- Trace `_parse_markdown` on a file with a code fence.
+- Re-read the tests in `tests/test_chunking.py` and say what each one protects.
